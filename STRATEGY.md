@@ -4,8 +4,8 @@
 
 The bot buys one third of its total holdings in each of ETH, SOL and RAY on
 each asset's first candle, then holds those three positions behind two exit
-rules only. It never re-enters, never adds to a position, and never trades on
-a single candle's direction.
+rules, with one re-entry allowed per asset after an exit. It never adds to a
+position, and never trades on a single candle's direction.
 
 ## The two exits
 
@@ -20,10 +20,21 @@ a single candle's direction.
    95% of that peak close, it sells 100% of that position. This lets one
    asset be cut loose while the others keep running.
 
+## The one re-entry
+
+After an exit, the bot may buy back into that asset once: when its close
+climbs back above its exit close plus 2% while the drawdown guard is clear,
+it buys a third of total holdings again. The point is a V-shaped dip — the
+guard sells near the bottom to cap the loss, and without a re-entry the bot
+would sit in cash for the whole recovery. The re-entry needs a real bounce
+(close 2% above where it sold), is allowed only once per asset, and costs
+nothing on the practice window because neither exit fires there.
+
 ## What it does not do
 
-- No entry after the first candle of an asset, and no re-entry after an
-  exit. A position sold by the guard or the trailing stop stays sold.
+- No entry after the first candle of an asset except the single re-entry
+  above. A position sold by the guard or the trailing stop stays sold
+  unless it earns its way back in.
 - No trading on 15-minute candle direction, no EMA, no momentum signal.
   The practice window showed a one-candle momentum bot churning 440 trades
   and paying 0.23 BTC in fees for a score of 0.62; this bot makes 3 trades

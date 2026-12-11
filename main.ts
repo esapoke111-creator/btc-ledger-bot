@@ -5,9 +5,12 @@
 // only — a 3% equity drawdown guard that sells every position when total
 // holdings fall 3% below their peak, and a 5% per-asset trailing stop that
 // sells a position when its close falls 5% below the highest close since
-// entry. No re-entry, no late exit: whatever is still held is sold by the
-// replay's forced closing sale at the latest close. The full reasoning is in
-// STRATEGY.md.
+// entry. One re-entry is allowed per asset: after an exit, if the asset's
+// close climbs back above its exit close plus 2% while the guard is clear,
+// buy a third again — so a V-shaped dip does not leave the bot in cash for
+// the whole recovery. No other re-entry, no late exit: whatever is still held
+// is sold by the replay's forced closing sale at the latest close. The full
+// reasoning is in STRATEGY.md.
 //
 // The protocol, one JSON object per line each way, nothing else:
 //   - In: {"asset":"ETH","t":<close ms>,"open":"…","high":"…","low":"…","close":"…","volume":"0"}
@@ -46,6 +49,7 @@ const START_PBTC = PBTC;
 const BUY_PCT = 33;
 const GUARD_NUM = 97n;
 const TRAIL_NUM = 95n;
+const REENTRY_NUM = 102n;
 const HOLD = { action: 'hold' } as const;
 
 /** One order waiting to fill: its side, its spend (buy) or quantity (sell), and the t it was decided at. */
@@ -55,13 +59,16 @@ interface Pending {
   t: number;
 }
 
-/** One asset's view: its position, latest close, peak close since entry, pending order, and whether its first line arrived. */
+/** One asset's view: its position, latest close, peak close since entry, pending order, whether its first line arrived, and its exit/re-entry state. */
 interface AssetView {
   qty: bigint;
   latest: bigint;
   peakClose: bigint;
   pending: Pending | null;
   seen: boolean;
+  exited: boolean;
+  exitClose: bigint;
+  reentered: boolean;
 }
 
 const afterFee = (x: bigint): bigint => (x * 9970n) / 10000n;
@@ -73,7 +80,7 @@ const views = new Map<string, AssetView>();
 
 function stateFor(asset: string): AssetView {
   let v = views.get(asset);
-  if (v === undefined) views.set(asset, (v = { qty: 0n, latest: 0n, peakClose: 0n, pending: null, seen: false }));
+  if (v === undefined) views.set(asset, (v = { qty: 0n, latest: 0n, peakClose: 0n, pending: null, seen: false, exited: false, exitClose: 0n, reentered: false }));
   return v;
 }
 
@@ -162,11 +169,27 @@ function decide(line: string): object {
     return HOLD;
   }
 
-  // No position, no pending order: nothing to exit, and this bot never re-enters.
-  if (v.qty <= 0n || v.pending !== null) return HOLD;
+  // No position, no pending order: one re-entry is allowed after an exit — buy a third again when the asset's close
+  // has climbed back above its exit close plus 2% while the drawdown guard is clear. Otherwise nothing to exit,
+  // and this bot never re-enters a second time.
+  if (v.qty <= 0n || v.pending !== null) {
+    if (v.qty <= 0n && v.pending === null && v.exited && !v.reentered && v.exitClose > 0n && k * 100n > v.exitClose * REENTRY_NUM && eq * 100n >= peakEquity * GUARD_NUM) {
+      const spend = (eq * BigInt(BUY_PCT)) / 100n;
+      let waiting = 0n;
+      for (const s of views.values()) if (s.pending !== null && s.pending.side === 'buy') waiting += s.pending.amount;
+      if (spend > 0n && spend <= btc - waiting) {
+        v.reentered = true;
+        v.pending = { side: 'buy', amount: spend, t: tt };
+        return { action: 'buy', pct: BUY_PCT };
+      }
+    }
+    return HOLD;
+  }
 
   // Drawdown guard: total holdings 3% below their peak — sell the whole position.
   if (eq * 100n < peakEquity * GUARD_NUM) {
+    v.exited = true;
+    v.exitClose = k;
     v.pending = { side: 'sell', amount: v.qty, t: tt };
     return { action: 'sell', pct: 100 };
   }
@@ -174,6 +197,8 @@ function decide(line: string): object {
   // Trailing stop: this asset's close 5% below its highest close since entry — sell the whole position.
   if (k > v.peakClose) v.peakClose = k;
   if (k * 100n < v.peakClose * TRAIL_NUM) {
+    v.exited = true;
+    v.exitClose = k;
     v.pending = { side: 'sell', amount: v.qty, t: tt };
     return { action: 'sell', pct: 100 };
   }
